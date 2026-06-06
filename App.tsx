@@ -1,517 +1,766 @@
-
-import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { 
-  Activity, 
-  Shield, 
-  Sun, 
-  Wind, 
-  Clock, 
-  Plus, 
-  Settings, 
-  ChevronRight,
-  AlertTriangle,
-  CheckCircle2,
-  Droplets,
-  Zap,
-  Camera,
+import React, { useEffect, useRef, useState } from 'react';
+import L from 'leaflet';
+import {
+  Radio,
+  Rocket,
+  Play,
+  Pause,
+  Crosshair,
   Trash2,
+  RefreshCw,
+  Gauge,
+  Satellite,
+  AlertTriangle,
   X,
-  History as HistoryIcon,
-  User,
-  Loader2,
-  ArrowRight
+  Target,
+  Activity,
 } from 'lucide-react';
-import { 
-  SkinGoal, 
-  ActiveType, 
-  UserProfile, 
-  SkinState, 
-  EnvState, 
-  RoutineLog, 
-  SymptomLog,
-  DecisionResult
-} from './types';
-import { calculateBarrierScore, getStatusColor, decideOnActive } from './services/engine';
-import { GoogleGenAI } from '@google/genai';
+import { FeedStatus, Track, TrackStatus, TrajectorySample } from './types';
+import {
+  LAUNCH_SITES,
+  MAP_ATTRIBUTION,
+  MAP_TILE_URL,
+  SPEED_STEPS,
+  STATUS_COLORS,
+} from './constants';
+import { propagate } from './services/ballistics';
+import { greatCirclePath, interpolate } from './services/geo';
+import { createBallisticTrack, demoScenario, fetchLiveLaunches } from './services/feed';
 
-// --- Types & Constants ---
-type Screen = 'DASHBOARD' | 'ROUTINE' | 'ADD' | 'HISTORY' | 'PROFILE';
+// --- Pure helpers ----------------------------------------------------------
 
-interface UserProduct {
-  id: string;
-  name: string;
-  category: 'cleanse' | 'moisturize' | 'active' | 'sunscreen';
-  actives: ActiveType[];
+interface Evaluation {
+  status: TrackStatus;
+  sample?: TrajectorySample;
+  fraction: number;
+  countdownMs?: number; // +ve = time until launch
+  elapsedS?: number;
 }
 
-// --- Components ---
+/** Current status / position of a track at simulation time `now` (epoch ms). */
+function evaluate(track: Track, now: number): Evaluation {
+  if (track.kind === 'LAUNCH') {
+    const countdownMs = track.launchTime - now;
+    return { status: countdownMs > 0 ? 'PRELAUNCH' : 'ORBITAL', fraction: 0, countdownMs };
+  }
+  const sol = track.solution!;
+  const target = track.target!;
+  const elapsedS = (now - track.launchTime) / 1000;
+  if (elapsedS <= 0) {
+    return {
+      status: 'PRELAUNCH',
+      sample: propagate(track.origin, target, sol, 0),
+      fraction: 0,
+      countdownMs: -elapsedS * 1000,
+      elapsedS,
+    };
+  }
+  if (elapsedS >= sol.flightTimeS) {
+    return {
+      status: 'IMPACT',
+      sample: propagate(track.origin, target, sol, sol.flightTimeS),
+      fraction: 1,
+      elapsedS,
+    };
+  }
+  const sample = propagate(track.origin, target, sol, elapsedS);
+  const f = sample.fraction;
+  const status: TrackStatus = f < 0.12 ? 'BOOST' : f < 0.85 ? 'MIDCOURSE' : 'TERMINAL';
+  return { status, sample, fraction: f, elapsedS };
+}
 
-const Header: React.FC<{ onSettings: () => void }> = ({ onSettings }) => (
-  <header className="flex justify-between items-center p-6 tactical-border bg-black/50 backdrop-blur-md sticky top-0 z-50">
-    <div className="flex items-center gap-2">
-      <div className="w-8 h-8 bg-green-500 rounded flex items-center justify-center">
-        <Activity className="text-black w-5 h-5" />
+const icon = (cls: string, size: number, html = '') =>
+  L.divIcon({
+    className: `mt-icon ${cls}`,
+    html,
+    iconSize: [size, size],
+    iconAnchor: [size / 2, size / 2],
+  });
+
+function fmtClock(ms: number): string {
+  return new Date(ms).toISOString().replace('T', ' ').slice(0, 19) + 'Z';
+}
+
+function fmtTimer(ms: number): string {
+  const past = ms <= 0;
+  const s = Math.floor(Math.abs(ms) / 1000);
+  const hh = String(Math.floor(s / 3600)).padStart(2, '0');
+  const mm = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
+  const ss = String(s % 60).padStart(2, '0');
+  return `T${past ? '+' : '-'}${hh}:${mm}:${ss}`;
+}
+
+const km = (v: number) => `${Math.round(v).toLocaleString()} km`;
+
+// --- Leaflet layer bundles -------------------------------------------------
+
+type Bundle =
+  | {
+      kind: 'BALLISTIC';
+      path: L.LatLngLiteral[];
+      predicted: L.Polyline;
+      traveled: L.Polyline;
+      origin: L.Marker;
+      target: L.Marker;
+      apogee: L.Marker;
+      vehicle: L.Marker;
+    }
+  | { kind: 'LAUNCH'; origin: L.Marker };
+
+// --- Component -------------------------------------------------------------
+
+export default function App() {
+  const mapElRef = useRef<HTMLDivElement>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const layersRef = useRef<Map<string, Bundle>>(new Map());
+  const drawRef = useRef<() => void>(() => {});
+
+  const [tracks, setTracks] = useState<Track[]>([]);
+  const [feedStatus, setFeedStatus] = useState<FeedStatus>('CONNECTING');
+  const [now, setNow] = useState<number>(Date.now());
+  const [playing, setPlaying] = useState(true);
+  const [speed, setSpeed] = useState(30);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [armedOrigin, setArmedOrigin] = useState<string>('');
+  const [showBanner, setShowBanner] = useState(true);
+
+  // Refs mirroring state, read by the animation loop and Leaflet callbacks.
+  const nowRef = useRef(now);
+  const playingRef = useRef(playing);
+  const speedRef = useRef(speed);
+  const tracksRef = useRef(tracks);
+  const selectedRef = useRef(selectedId);
+  const armedRef = useRef(armedOrigin);
+  nowRef.current = now;
+  playingRef.current = playing;
+  speedRef.current = speed;
+  tracksRef.current = tracks;
+  selectedRef.current = selectedId;
+  armedRef.current = armedOrigin;
+
+  // --- Per-frame draw: update Leaflet layers without re-rendering React. ---
+  drawRef.current = () => {
+    const layers = layersRef.current;
+    const t = nowRef.current;
+    for (const track of tracksRef.current) {
+      const bundle = layers.get(track.id);
+      if (!bundle) continue;
+      const ev = evaluate(track, t);
+      const selected = track.id === selectedRef.current;
+
+      if (bundle.kind === 'LAUNCH') {
+        const el = bundle.origin.getElement();
+        if (el) el.style.opacity = selected ? '1' : '0.95';
+        continue;
+      }
+
+      const color = STATUS_COLORS[ev.status];
+      bundle.predicted.setStyle({
+        color: selected ? '#71717a' : '#3f3f46',
+        opacity: selected ? 0.9 : 0.5,
+      });
+
+      const vEl = bundle.vehicle.getElement();
+      if (ev.status === 'PRELAUNCH') {
+        bundle.vehicle.setLatLng(track.origin);
+        if (vEl) vEl.style.opacity = '0';
+        bundle.traveled.setLatLngs([]);
+      } else if (ev.sample) {
+        const { lat, lng } = ev.sample.position;
+        bundle.vehicle.setLatLng([lat, lng]);
+        if (vEl) {
+          vEl.style.opacity = '1';
+          vEl.style.color = color;
+        }
+        const steps = bundle.path.length - 1;
+        const k = Math.max(1, Math.round(ev.fraction * steps));
+        bundle.traveled.setLatLngs(bundle.path.slice(0, k + 1));
+        bundle.traveled.setStyle({ color, weight: selected ? 3 : 2 });
+      }
+    }
+  };
+
+  // --- Create the map once. ---
+  useEffect(() => {
+    if (!mapElRef.current || mapRef.current) return;
+    const map = L.map(mapElRef.current, {
+      center: [25, 10],
+      zoom: 2,
+      minZoom: 2,
+      worldCopyJump: true,
+      zoomControl: true,
+      attributionControl: true,
+    });
+    L.tileLayer(MAP_TILE_URL, {
+      attribution: MAP_ATTRIBUTION,
+      subdomains: 'abcd',
+      maxZoom: 18,
+    }).addTo(map);
+
+    map.on('click', (e: L.LeafletMouseEvent) => {
+      const originName = armedRef.current;
+      if (!originName) return;
+      const s = LAUNCH_SITES.find((x) => x.name === originName);
+      if (!s) return;
+      const target = {
+        lat: e.latlng.lat,
+        lng: e.latlng.lng,
+        name: `Impact ${e.latlng.lat.toFixed(2)}, ${e.latlng.lng.toFixed(2)}`,
+      };
+      const track = createBallisticTrack({ ...s }, target, nowRef.current + 1500);
+      setTracks((prev) => [...prev, track]);
+      setSelectedId(track.id);
+      setArmedOrigin('');
+    });
+
+    mapRef.current = map;
+    setTimeout(() => map.invalidateSize(), 0);
+    return () => {
+      map.remove();
+      mapRef.current = null;
+      layersRef.current.clear();
+    };
+  }, []);
+
+  // --- Sync Leaflet layers with the track list. ---
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const layers = layersRef.current;
+    const seen = new Set<string>();
+
+    const select = (id: string) => () => setSelectedId(id);
+
+    for (const track of tracks) {
+      seen.add(track.id);
+      if (layers.has(track.id)) continue;
+
+      if (track.kind === 'LAUNCH') {
+        const origin = L.marker(track.origin, {
+          icon: icon('mt-live', 14, '<span class="ring"></span><span class="core"></span>'),
+        })
+          .addTo(map)
+          .bindTooltip(
+            `${track.label}<br>${track.originName}${track.vehicle ? `<br>${track.vehicle}` : ''}`,
+            { direction: 'top', offset: [0, -8] }
+          )
+          .on('click', select(track.id));
+        layers.set(track.id, { kind: 'LAUNCH', origin });
+        continue;
+      }
+
+      const target = track.target!;
+      const path = greatCirclePath(track.origin, target, 128);
+      const predicted = L.polyline(path, {
+        color: '#3f3f46',
+        weight: 1,
+        opacity: 0.5,
+        dashArray: '4 6',
+      }).addTo(map);
+      const traveled = L.polyline([], { color: '#22c55e', weight: 2 }).addTo(map);
+      const origin = L.marker(track.origin, { icon: icon('mt-origin', 10) })
+        .addTo(map)
+        .bindTooltip(`${track.label} · launch<br>${track.originName}`, {
+          direction: 'top',
+          offset: [0, -6],
+        })
+        .on('click', select(track.id));
+      const targetMarker = L.marker(target, { icon: icon('mt-target', 16) })
+        .addTo(map)
+        .bindTooltip(track.targetName ?? 'Impact point', { direction: 'top' })
+        .on('click', select(track.id));
+      const apogee = L.marker(interpolate(track.origin, target, 0.5), {
+        icon: icon('mt-apogee', 9),
+      })
+        .addTo(map)
+        .bindTooltip(`Apogee ≈ ${km(track.solution!.apogeeKm)}`, { direction: 'top' });
+      const vehicle = L.marker(track.origin, {
+        icon: icon('mt-vehicle', 12, '<span class="ring"></span><span class="core"></span>'),
+        zIndexOffset: 1000,
+      })
+        .addTo(map)
+        .on('click', select(track.id));
+
+      layers.set(track.id, {
+        kind: 'BALLISTIC',
+        path,
+        predicted,
+        traveled,
+        origin,
+        target: targetMarker,
+        apogee,
+        vehicle,
+      });
+    }
+
+    for (const [id, bundle] of layers) {
+      if (seen.has(id)) continue;
+      if (bundle.kind === 'BALLISTIC') {
+        [bundle.predicted, bundle.traveled, bundle.origin, bundle.target, bundle.apogee, bundle.vehicle].forEach(
+          (l) => l.remove()
+        );
+      } else {
+        bundle.origin.remove();
+      }
+      layers.delete(id);
+    }
+
+    drawRef.current();
+  }, [tracks]);
+
+  // --- Animation loop (runs once). ---
+  useEffect(() => {
+    let raf = 0;
+    let last = performance.now();
+    let acc = 0;
+    const loop = (t: number) => {
+      const dt = t - last;
+      last = t;
+      if (playingRef.current) nowRef.current += dt * speedRef.current;
+      drawRef.current();
+      acc += dt;
+      if (acc >= 100) {
+        acc = 0;
+        setNow(nowRef.current);
+      }
+      raf = requestAnimationFrame(loop);
+    };
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, []);
+
+  // --- Initial data load: demo trajectories + live feed. ---
+  useEffect(() => {
+    const seed = Date.now();
+    nowRef.current = seed;
+    setNow(seed);
+    setTracks(demoScenario(seed));
+    fetchLiveLaunches()
+      .then((live) => {
+        setTracks((prev) => [...prev, ...live]);
+        setFeedStatus('LIVE');
+      })
+      .catch(() => setFeedStatus('OFFLINE'));
+  }, []);
+
+  // --- Pan to a track when selected. ---
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !selectedId) return;
+    const track = tracks.find((t) => t.id === selectedId);
+    if (!track) return;
+    map.setView([track.origin.lat, track.origin.lng], Math.max(map.getZoom(), 4), {
+      animate: true,
+    });
+  }, [selectedId]);
+
+  // --- Toolbar actions ---
+  const refreshFeed = () => {
+    setFeedStatus('CONNECTING');
+    fetchLiveLaunches()
+      .then((live) => {
+        setTracks((prev) => [...prev.filter((t) => t.kind !== 'LAUNCH'), ...live]);
+        setFeedStatus('LIVE');
+      })
+      .catch(() => setFeedStatus('OFFLINE'));
+  };
+  const clearSims = () => {
+    setTracks((prev) => prev.filter((t) => t.kind !== 'BALLISTIC'));
+    setSelectedId(null);
+  };
+  const loadDemo = () =>
+    setTracks((prev) => [
+      ...prev.filter((t) => t.kind === 'LAUNCH'),
+      ...demoScenario(nowRef.current + 1000),
+    ]);
+
+  // --- Derived UI data ---
+  const evaluated = tracks
+    .map((track) => ({ track, ev: evaluate(track, now) }))
+    .sort((a, b) => rank(a) - rank(b));
+  const selected = evaluated.find((e) => e.track.id === selectedId) ?? null;
+  const inFlight = evaluated.filter(
+    (e) => e.track.kind === 'BALLISTIC' && e.ev.status !== 'PRELAUNCH' && e.ev.status !== 'IMPACT'
+  ).length;
+
+  return (
+    <div className="h-full w-full flex flex-col bg-black text-zinc-100">
+      <TopBar
+        now={now}
+        feedStatus={feedStatus}
+        playing={playing}
+        speed={speed}
+        liveCount={tracks.filter((t) => t.kind === 'LAUNCH').length}
+        inFlight={inFlight}
+        onTogglePlay={() => setPlaying((p) => !p)}
+        onSpeed={setSpeed}
+        onRefresh={refreshFeed}
+      />
+
+      {showBanner && <Banner onClose={() => setShowBanner(false)} feedStatus={feedStatus} />}
+
+      <div className="relative flex-1 min-h-0">
+        <div ref={mapElRef} className="absolute inset-0" />
+
+        {/* Scenario builder (top-left) */}
+        <div className="absolute top-3 left-3 z-[500] w-72 max-w-[80vw] pointer-events-auto">
+          <div className="bg-zinc-950/85 backdrop-blur-md tactical-border rounded-xl p-3 space-y-3">
+            <div className="flex items-center gap-2 text-xs font-mono uppercase tracking-widest text-zinc-400">
+              <Crosshair className="w-4 h-4 text-green-500" /> Trajectory Builder
+            </div>
+            <select
+              value={armedOrigin}
+              onChange={(e) => setArmedOrigin(e.target.value)}
+              className="w-full bg-zinc-900 border border-zinc-800 rounded-lg px-2 py-2 text-sm font-mono focus:outline-none focus:border-green-500"
+            >
+              <option value="">Select launch site…</option>
+              {LAUNCH_SITES.map((s) => (
+                <option key={s.name} value={s.name}>
+                  {s.name} ({s.country})
+                </option>
+              ))}
+            </select>
+            <p className="text-[11px] text-zinc-500 leading-relaxed">
+              {armedOrigin ? (
+                <span className="text-green-400">
+                  ARMED — click anywhere on the map to set the impact point.
+                </span>
+              ) : (
+                'Pick a site, then click the map to compute a minimum-energy ballistic arc.'
+              )}
+            </p>
+            <div className="flex gap-2">
+              <button
+                onClick={loadDemo}
+                className="flex-1 text-[11px] font-mono uppercase bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 rounded-lg px-2 py-1.5 transition-colors"
+              >
+                Demo
+              </button>
+              <button
+                onClick={clearSims}
+                className="flex-1 text-[11px] font-mono uppercase bg-zinc-900 hover:bg-red-950 border border-zinc-800 hover:border-red-500/40 rounded-lg px-2 py-1.5 flex items-center justify-center gap-1 transition-colors"
+              >
+                <Trash2 className="w-3 h-3" /> Clear
+              </button>
+            </div>
+          </div>
+          <Legend />
+        </div>
+
+        {/* Telemetry (right) */}
+        <div className="absolute top-3 right-3 bottom-3 z-[500] w-80 max-w-[85vw] pointer-events-auto flex flex-col gap-3">
+          {selected && <DetailCard entry={selected} now={now} onClose={() => setSelectedId(null)} />}
+          <TrackList
+            entries={evaluated}
+            selectedId={selectedId}
+            onSelect={setSelectedId}
+            now={now}
+          />
+        </div>
       </div>
-      <h1 className="text-xl font-bold tracking-tighter font-space">SKIN OPS</h1>
     </div>
-    <div className="flex items-center gap-4">
-      <div className="text-xs font-mono text-zinc-500 hidden sm:block">STATUS: OPERATIONAL</div>
-      <Settings className="w-5 h-5 text-zinc-400 cursor-pointer" onClick={onSettings} />
+  );
+}
+
+// rank: in-flight sims first, then prelaunch sims, then live by soonest, impacts last.
+function rank({ track, ev }: { track: Track; ev: Evaluation }): number {
+  if (track.kind === 'BALLISTIC') {
+    if (ev.status === 'IMPACT') return 5e12;
+    if (ev.status === 'PRELAUNCH') return 1e12 + (ev.countdownMs ?? 0);
+    return -1e12 + (ev.elapsedS ?? 0); // active flights sorted by elapsed
+  }
+  return 2e12 + (ev.countdownMs ?? 0);
+}
+
+// --- Sub-components --------------------------------------------------------
+
+const FEED_BADGE: Record<FeedStatus, { label: string; cls: string }> = {
+  CONNECTING: { label: 'FEED: CONNECTING', cls: 'text-yellow-400 border-yellow-500/40' },
+  LIVE: { label: 'FEED: LIVE', cls: 'text-green-400 border-green-500/40' },
+  OFFLINE: { label: 'FEED: OFFLINE', cls: 'text-red-400 border-red-500/40' },
+};
+
+const TopBar: React.FC<{
+  now: number;
+  feedStatus: FeedStatus;
+  playing: boolean;
+  speed: number;
+  liveCount: number;
+  inFlight: number;
+  onTogglePlay: () => void;
+  onSpeed: (s: number) => void;
+  onRefresh: () => void;
+}> = ({ now, feedStatus, playing, speed, liveCount, inFlight, onTogglePlay, onSpeed, onRefresh }) => (
+  <header className="flex items-center justify-between gap-4 px-4 py-2.5 border-b border-zinc-800 bg-black/80 backdrop-blur-md z-[600]">
+    <div className="flex items-center gap-3">
+      <div className="w-8 h-8 bg-green-500 rounded flex items-center justify-center">
+        <Satellite className="w-5 h-5 text-black" />
+      </div>
+      <div>
+        <h1 className="text-lg font-bold font-space tracking-tight leading-none">SIGNAL</h1>
+        <p className="text-[10px] font-mono text-zinc-500 uppercase tracking-widest">
+          Launch &amp; Trajectory Tracker
+        </p>
+      </div>
+    </div>
+
+    <div className="hidden md:flex items-center gap-4 font-mono text-xs">
+      <span className="text-zinc-300">{fmtClock(now)}</span>
+      <span className="flex items-center gap-1 text-cyan-400">
+        <Radio className="w-3.5 h-3.5" /> {liveCount} live
+      </span>
+      <span className="flex items-center gap-1 text-green-400">
+        <Activity className="w-3.5 h-3.5" /> {inFlight} in-flight
+      </span>
+    </div>
+
+    <div className="flex items-center gap-2">
+      <button
+        onClick={onRefresh}
+        className={`text-[10px] font-mono px-2 py-1 rounded border bg-zinc-950 ${FEED_BADGE[feedStatus].cls} flex items-center gap-1`}
+        title="Refresh live feed"
+      >
+        <RefreshCw className="w-3 h-3" /> {FEED_BADGE[feedStatus].label}
+      </button>
+      <div className="flex items-center gap-1 bg-zinc-900 border border-zinc-800 rounded-lg px-1 py-1">
+        <button onClick={onTogglePlay} className="p-1 hover:text-green-400" title="Play / pause">
+          {playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
+        </button>
+        <Gauge className="w-3.5 h-3.5 text-zinc-500" />
+        <select
+          value={speed}
+          onChange={(e) => onSpeed(Number(e.target.value))}
+          className="bg-transparent text-xs font-mono focus:outline-none cursor-pointer"
+          title="Simulation speed"
+        >
+          {SPEED_STEPS.map((s) => (
+            <option key={s} value={s} className="bg-zinc-900">
+              {s}×
+            </option>
+          ))}
+        </select>
+      </div>
     </div>
   </header>
 );
 
-const ScoreGauge: React.FC<{ score: number }> = ({ score }) => {
-  const color = getStatusColor(score);
-  return (
-    <div className="relative flex flex-col items-center justify-center p-8 bg-zinc-900/50 rounded-2xl tactical-border">
-      <div className="absolute top-2 right-4 text-[10px] font-mono text-zinc-500 uppercase tracking-widest">Barrier Health</div>
-      <div className={`text-7xl font-bold font-space ${color} transition-all duration-700`}>
-        {score}
-      </div>
-      <div className="text-xs text-zinc-400 mt-2 font-mono uppercase tracking-tighter">
-        {score > 75 ? 'Resilient' : score > 55 ? 'Stable' : score > 30 ? 'Compromised' : 'Critical'}
-      </div>
-      
-      <div className="w-full mt-6 h-1 bg-zinc-800 rounded-full overflow-hidden">
-        <div 
-          className={`h-full bg-current transition-all duration-1000 ${color}`} 
-          style={{ width: `${score}%` }}
-        />
-      </div>
-    </div>
-  );
-};
+const Banner: React.FC<{ onClose: () => void; feedStatus: FeedStatus }> = ({ onClose, feedStatus }) => (
+  <div className="flex items-start gap-3 px-4 py-2 bg-amber-950/40 border-b border-amber-500/30 text-[11px] leading-relaxed text-amber-200/90 z-[600]">
+    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+    <p className="flex-1">
+      <span className="font-semibold">How this works:</span> the{' '}
+      <span className="text-cyan-300 font-mono">LIVE</span> layer shows real upcoming orbital
+      launches from the public Launch Library 2 feed (The Space Devs).{' '}
+      {feedStatus === 'OFFLINE' && (
+        <span className="text-red-300">Feed unreachable — showing simulation only. </span>
+      )}
+      The <span className="text-green-300 font-mono">BALLISTIC</span> layer is a physics{' '}
+      <span className="font-semibold">simulation</span> (Keplerian minimum-energy model) — it is{' '}
+      <span className="font-semibold">not</span> real-time tracking of live weapons, which is not
+      publicly available. For education and situational awareness only.
+    </p>
+    <button onClick={onClose} className="text-amber-400/70 hover:text-amber-200">
+      <X className="w-4 h-4" />
+    </button>
+  </div>
+);
 
-const EnvCard: React.FC<{ env: EnvState }> = ({ env }) => (
-  <div className="grid grid-cols-2 gap-4">
-    <div className="p-4 bg-zinc-900/30 rounded-xl tactical-border flex items-center gap-3">
-      <Sun className="text-yellow-500 w-5 h-5" />
-      <div>
-        <div className="text-[10px] text-zinc-500 uppercase font-mono">UV Index</div>
-        <div className="text-sm font-bold">{env.uvIndex} <span className="text-xs font-normal text-zinc-400">High</span></div>
-      </div>
-    </div>
-    <div className="p-4 bg-zinc-900/30 rounded-xl tactical-border flex items-center gap-3">
-      <Droplets className="text-blue-400 w-5 h-5" />
-      <div>
-        <div className="text-[10px] text-zinc-500 uppercase font-mono">Humidity</div>
-        <div className="text-sm font-bold">{env.humidity}%</div>
-      </div>
+const Legend: React.FC = () => (
+  <div className="mt-3 bg-zinc-950/85 backdrop-blur-md tactical-border rounded-xl p-3">
+    <div className="text-[10px] font-mono uppercase tracking-widest text-zinc-500 mb-2">Phase</div>
+    <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-[11px] font-mono">
+      {(
+        [
+          ['BOOST', 'Boost'],
+          ['MIDCOURSE', 'Midcourse'],
+          ['TERMINAL', 'Terminal'],
+          ['ORBITAL', 'Live launch'],
+        ] as [TrackStatus, string][]
+      ).map(([k, label]) => (
+        <div key={k} className="flex items-center gap-2 text-zinc-300">
+          <span
+            className="w-2.5 h-2.5 rounded-full"
+            style={{ background: STATUS_COLORS[k], boxShadow: `0 0 6px ${STATUS_COLORS[k]}` }}
+          />
+          {label}
+        </div>
+      ))}
     </div>
   </div>
 );
 
-const RoutineItem: React.FC<{ 
-  title: string; 
-  status: 'GREEN' | 'YELLOW' | 'RED';
-  reason: string;
-  suggestion: string;
-}> = ({ title, status, reason, suggestion }) => {
-  const statusConfig = {
-    GREEN: { icon: <CheckCircle2 className="text-green-500" />, bg: 'border-green-500/30 bg-green-500/5' },
-    YELLOW: { icon: <AlertTriangle className="text-yellow-500" />, bg: 'border-yellow-500/30 bg-yellow-500/5' },
-    RED: { icon: <Shield className="text-red-500" />, bg: 'border-red-500/30 bg-red-500/5' }
-  };
+const StatusDot: React.FC<{ status: TrackStatus }> = ({ status }) => (
+  <span
+    className="inline-block w-2.5 h-2.5 rounded-full shrink-0"
+    style={{ background: STATUS_COLORS[status], boxShadow: `0 0 6px ${STATUS_COLORS[status]}` }}
+  />
+);
 
-  return (
-    <div className={`p-4 rounded-xl border ${statusConfig[status].bg} mb-3`}>
-      <div className="flex justify-between items-center mb-2">
-        <h3 className="font-bold flex items-center gap-2">
-          {statusConfig[status].icon}
-          {title}
-        </h3>
-        <span className={`text-[10px] font-mono px-2 py-0.5 rounded border border-current ${status === 'GREEN' ? 'text-green-500' : status === 'YELLOW' ? 'text-yellow-500' : 'text-red-500'}`}>
-          {status}
-        </span>
+const TrackList: React.FC<{
+  entries: { track: Track; ev: Evaluation }[];
+  selectedId: string | null;
+  onSelect: (id: string) => void;
+  now: number;
+}> = ({ entries, selectedId, onSelect, now }) => (
+  <div className="flex-1 min-h-0 bg-zinc-950/85 backdrop-blur-md tactical-border rounded-xl flex flex-col overflow-hidden">
+    <div className="px-3 py-2 border-b border-zinc-800 flex items-center justify-between">
+      <span className="text-xs font-mono uppercase tracking-widest text-zinc-400">Tracks</span>
+      <span className="text-[10px] font-mono text-zinc-600">{entries.length} contacts</span>
+    </div>
+    <div className="overflow-y-auto flex-1">
+      {entries.length === 0 && (
+        <p className="p-4 text-xs text-zinc-600 italic">No contacts. Build a trajectory or refresh the feed.</p>
+      )}
+      {entries.map(({ track, ev }) => {
+        const active = track.id === selectedId;
+        const live = track.kind === 'LAUNCH';
+        return (
+          <button
+            key={track.id}
+            onClick={() => onSelect(track.id)}
+            className={`w-full text-left px-3 py-2 border-b border-zinc-900 flex items-center gap-3 transition-colors ${
+              active ? 'bg-zinc-900' : 'hover:bg-zinc-900/50'
+            }`}
+          >
+            <StatusDot status={ev.status} />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 text-sm truncate">
+                {live ? (
+                  <Rocket className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                ) : (
+                  <Target className="w-3.5 h-3.5 text-green-400 shrink-0" />
+                )}
+                <span className="truncate font-medium">{track.label}</span>
+              </div>
+              <div className="text-[10px] font-mono text-zinc-500 truncate">
+                {live ? track.originName : `${track.originName} → ${track.targetName ?? '?'}`}
+              </div>
+            </div>
+            <div className="text-right shrink-0">
+              <div className="text-[10px] font-mono text-zinc-400">
+                {ev.status === 'IMPACT'
+                  ? 'IMPACT'
+                  : ev.countdownMs !== undefined
+                  ? fmtTimer(ev.countdownMs)
+                  : `${Math.round(ev.fraction * 100)}%`}
+              </div>
+              {!live && ev.sample && ev.status !== 'PRELAUNCH' && (
+                <div className="text-[10px] font-mono text-zinc-600">
+                  {Math.round(ev.sample.position.altKm)}km
+                </div>
+              )}
+            </div>
+          </button>
+        );
+      })}
+    </div>
+  </div>
+);
+
+const Stat: React.FC<{ label: string; value: string; accent?: string }> = ({ label, value, accent }) => (
+  <div className="bg-zinc-900/60 rounded-lg p-2">
+    <div className="text-[9px] font-mono uppercase tracking-widest text-zinc-500">{label}</div>
+    <div className={`text-sm font-mono ${accent ?? 'text-zinc-100'}`}>{value}</div>
+  </div>
+);
+
+const DetailCard: React.FC<{
+  entry: { track: Track; ev: Evaluation };
+  now: number;
+  onClose: () => void;
+}> = ({ entry, onClose }) => {
+  const { track, ev } = entry;
+  const color = STATUS_COLORS[ev.status];
+
+  if (track.kind === 'LAUNCH') {
+    return (
+      <div className="bg-zinc-950/90 backdrop-blur-md tactical-border rounded-xl p-3">
+        <Head label={track.label} status={ev.status} color={color} onClose={onClose} />
+        <div className="grid grid-cols-2 gap-2 mt-3">
+          <Stat label="Countdown" value={fmtTimer(ev.countdownMs ?? 0)} accent="text-cyan-300" />
+          <Stat label="Vehicle" value={track.vehicle ?? '—'} />
+          <Stat label="Provider" value={track.provider ?? '—'} />
+          <Stat label="Pad" value={track.originName} />
+        </div>
+        <div className="mt-2 text-[10px] font-mono text-zinc-500">
+          {track.origin.lat.toFixed(2)}, {track.origin.lng.toFixed(2)} · scheduled {fmtClock(track.launchTime)}
+        </div>
+        {track.infoUrl && (
+          <a
+            href={track.infoUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="mt-2 inline-block text-[11px] font-mono text-cyan-400 hover:underline"
+          >
+            mission details →
+          </a>
+        )}
       </div>
-      <p className="text-sm text-zinc-300 mb-2">{reason}</p>
-      <div className="bg-black/40 p-2 rounded text-xs font-mono text-zinc-400 flex gap-2 items-start">
-        <Zap className="w-3 h-3 text-zinc-500 mt-0.5" />
-        <div>RECMD: {suggestion}</div>
+    );
+  }
+
+  const sol = track.solution!;
+  const alt = ev.sample ? ev.sample.position.altKm : 0;
+  const vel = ev.sample ? ev.sample.velKmS : sol.burnoutVelKmS;
+  return (
+    <div className="bg-zinc-950/90 backdrop-blur-md tactical-border rounded-xl p-3">
+      <Head label={`${sol.class} · ${track.label}`} status={ev.status} color={color} onClose={onClose} />
+      <div className="text-[10px] font-mono text-zinc-500 mt-1 truncate">
+        {track.originName} → {track.targetName}
+      </div>
+      <div className="grid grid-cols-3 gap-2 mt-3">
+        <Stat label="Range" value={km(sol.rangeKm)} />
+        <Stat label="Apogee" value={km(sol.apogeeKm)} accent="text-cyan-300" />
+        <Stat label="Flight" value={`${Math.floor(sol.flightTimeS / 60)}m ${Math.round(sol.flightTimeS % 60)}s`} />
+        <Stat
+          label="Altitude"
+          value={`${Math.round(alt)} km`}
+          accent={ev.status === 'PRELAUNCH' ? 'text-zinc-500' : 'text-green-300'}
+        />
+        <Stat label="Velocity" value={`${vel.toFixed(2)} km/s`} accent="text-green-300" />
+        <Stat
+          label={ev.status === 'IMPACT' ? 'Status' : ev.status === 'PRELAUNCH' ? 'Launch in' : 'Downrange'}
+          value={
+            ev.status === 'IMPACT'
+              ? 'IMPACT'
+              : ev.status === 'PRELAUNCH'
+              ? fmtTimer(ev.countdownMs ?? 0)
+              : `${Math.round(ev.fraction * 100)}%`
+          }
+          accent="text-zinc-200"
+        />
+      </div>
+      <div className="mt-2 h-1.5 bg-zinc-800 rounded-full overflow-hidden">
+        <div
+          className="h-full rounded-full transition-[width] duration-200"
+          style={{ width: `${ev.fraction * 100}%`, background: color }}
+        />
+      </div>
+      <div className="mt-2 text-[10px] font-mono text-zinc-600">
+        Burnout {sol.burnoutVelKmS.toFixed(2)} km/s · re-entry ≈ {sol.reentryVelKmS.toFixed(2)} km/s (drag-free model)
       </div>
     </div>
   );
 };
 
-// --- Main App ---
-
-export default function App() {
-  const [currentScreen, setCurrentScreen] = useState<Screen>('DASHBOARD');
-  const [userProfile, setUserProfile] = useState<UserProfile>({
-    name: "Alex",
-    goals: [SkinGoal.ACNE, SkinGoal.ANTI_AGING],
-    sensitivity: 4,
-    shaves: true,
-    fragranceTolerance: false
-  });
-
-  const [products, setProducts] = useState<UserProduct[]>([
-    { id: '1', name: 'Gentle Cleanser', category: 'cleanse', actives: [] },
-    { id: '2', name: 'Retinol 0.5%', category: 'active', actives: [ActiveType.RETINOID] },
-    { id: '3', name: 'Daily Sunscreen SPF 50', category: 'sunscreen', actives: [] },
-  ]);
-
-  const [skinState, setSkinState] = useState<SkinState>({
-    barrierScore: 82,
-    lastUpdated: Date.now(),
-    currentSymptoms: {
-      timestamp: Date.now(),
-      stinging: false,
-      redness: false,
-      peeling: false,
-      dryness: false,
-      burning: false
-    }
-  });
-
-  const [envState] = useState<EnvState>({
-    uvIndex: 8,
-    humidity: 22,
-    temp: 84,
-    pollution: 42
-  });
-
-  const [routineLogs, setRoutineLogs] = useState<RoutineLog[]>([]);
-  const [isScanning, setIsScanning] = useState(false);
-  const [showCheckIn, setShowCheckIn] = useState(false);
-
-  // Generate Decisions for current products
-  const productDecisions = useMemo(() => {
-    return products.map(p => {
-      // For actives, run the engine. For others, assume Green unless barrier is critical.
-      let decision: DecisionResult;
-      if (p.category === 'active' && p.actives.length > 0) {
-        decision = decideOnActive(p.actives[0], skinState.barrierScore, skinState.currentSymptoms, envState);
-      } else {
-        decision = {
-          status: skinState.barrierScore < 30 ? 'YELLOW' : 'GREEN',
-          reason: skinState.barrierScore < 30 ? 'Low barrier health - keep it simple.' : 'Safe for daily maintenance.',
-          suggestion: skinState.barrierScore < 30 ? 'Apply to damp skin.' : 'Use as directed.'
-        };
-      }
-      return { ...p, decision };
-    });
-  }, [products, skinState.barrierScore, skinState.currentSymptoms, envState]);
-
-  const toggleSymptom = (symptom: keyof SymptomLog) => {
-    if (symptom === 'timestamp') return;
-    const newSymptoms = { ...skinState.currentSymptoms, [symptom]: !skinState.currentSymptoms[symptom] };
-    const newScore = calculateBarrierScore(82, newSymptoms, routineLogs, envState);
-    setSkinState({ ...skinState, currentSymptoms: newSymptoms, barrierScore: newScore });
-    
-    // Log to history if symptom is newly true
-    if (newSymptoms[symptom]) {
-      setRoutineLogs(prev => [{
-        timestamp: Date.now(),
-        productName: `SYMPTOM: ${symptom.toUpperCase()}`,
-        category: 'cleanse', // placeholder
-        activesUsed: []
-      }, ...prev]);
-    }
-  };
-
-  const handleScanProduct = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    setIsScanning(true);
-    try {
-      const reader = new FileReader();
-      const base64Promise = new Promise<string>((resolve) => {
-        reader.onload = () => resolve((reader.result as string).split(',')[1]);
-      });
-      reader.readAsDataURL(file);
-      const base64Data = await base64Promise;
-
-      const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
-      const response = await ai.models.generateContent({
-        model: 'gemini-2.5-flash-image',
-        contents: {
-          parts: [
-            { inlineData: { data: base64Data, mimeType: file.type } },
-            { text: "Analyze this skincare product. Identify the 'name', 'category' (choose from: cleanse, moisturize, active, sunscreen), and 'actives' (choose from: Retinoid, AHA/BHA, Vitamin C, Benzoyl Peroxide, Azelaic Acid, Niacinamide). Return as valid JSON with these keys." }
-          ]
-        }
-      });
-
-      const text = response.text || '{}';
-      const cleaned = text.replace(/```json|```/g, '').trim();
-      const result = JSON.parse(cleaned);
-
-      const newProduct: UserProduct = {
-        id: Date.now().toString(),
-        name: result.name || 'Unknown Product',
-        category: result.category || 'moisturize',
-        actives: (result.actives || []).filter((a: string) => Object.values(ActiveType).includes(a as ActiveType))
-      };
-
-      setProducts(prev => [...prev, newProduct]);
-      setCurrentScreen('ROUTINE');
-    } catch (err) {
-      console.error("Scanning failed", err);
-      alert("AI Scan failed. Please try again or add manually.");
-    } finally {
-      setIsScanning(false);
-    }
-  };
-
-  const deleteProduct = (id: string) => {
-    setProducts(prev => prev.filter(p => p.id !== id));
-  };
-
-  // --- Screens ---
-
-  const Dashboard = () => (
-    <div className="space-y-8 animate-in fade-in duration-500">
-      <ScoreGauge score={skinState.barrierScore} />
-      <EnvCard env={envState} />
-      
-      <section className="bg-zinc-900/40 p-5 rounded-2xl tactical-border">
-        <div className="flex justify-between items-center">
-          <div>
-            <h2 className="text-lg font-bold font-space">Symptom Pulse</h2>
-            <p className="text-xs text-zinc-500">Real-time barrier health check</p>
-          </div>
-          <button 
-            onClick={() => setShowCheckIn(!showCheckIn)}
-            className="bg-zinc-800 hover:bg-zinc-700 p-2 rounded-lg transition-colors"
-          >
-            {showCheckIn ? <ChevronRight className="rotate-90" /> : <Plus />}
-          </button>
-        </div>
-
-        {showCheckIn && (
-          <div className="grid grid-cols-2 gap-3 mt-6 animate-in slide-in-from-top duration-300">
-            {['stinging', 'redness', 'peeling', 'dryness', 'burning'].map((sym) => (
-              <button
-                key={sym}
-                onClick={() => toggleSymptom(sym as keyof SymptomLog)}
-                className={`p-3 rounded-xl border text-sm font-mono uppercase transition-all ${
-                  skinState.currentSymptoms[sym as keyof SymptomLog]
-                    ? 'bg-red-500/20 border-red-500 text-red-400'
-                    : 'bg-zinc-900 border-zinc-800 text-zinc-500'
-                }`}
-              >
-                {sym}
-              </button>
-            ))}
-          </div>
-        )}
-      </section>
-
-      <section className="space-y-4">
-        <div className="flex justify-between items-center mb-4">
-          <div className="flex items-center gap-2">
-            <Clock className="w-5 h-5 text-green-500" />
-            <h2 className="text-xl font-bold font-space uppercase tracking-tight">Priority Decisions</h2>
-          </div>
-          <button onClick={() => setCurrentScreen('ROUTINE')} className="text-xs text-zinc-500 flex items-center gap-1 font-mono uppercase">View All <ChevronRight className="w-3 h-3" /></button>
-        </div>
-        
-        {productDecisions.filter(d => d.category === 'active').slice(0, 2).map((d) => (
-          <RoutineItem 
-            key={d.id}
-            title={d.name}
-            status={d.decision.status}
-            reason={d.decision.reason}
-            suggestion={d.decision.suggestion}
-          />
-        ))}
-      </section>
+const Head: React.FC<{ label: string; status: TrackStatus; color: string; onClose: () => void }> = ({
+  label,
+  status,
+  color,
+  onClose,
+}) => (
+  <div className="flex items-center justify-between gap-2">
+    <div className="flex items-center gap-2 min-w-0">
+      <StatusDot status={status} />
+      <span className="font-semibold truncate">{label}</span>
     </div>
-  );
-
-  const RoutineView = () => (
-    <div className="space-y-6 animate-in slide-in-from-bottom duration-500">
-      <div className="flex justify-between items-end">
-        <h2 className="text-3xl font-bold font-space">MY SHELF</h2>
-        <button onClick={() => setCurrentScreen('ADD')} className="text-xs font-mono uppercase bg-green-500 text-black px-3 py-1 rounded-full font-bold">+ Add</button>
-      </div>
-
-      <div className="space-y-8">
-        {['cleanse', 'active', 'moisturize', 'sunscreen'].map(cat => (
-          <div key={cat} className="space-y-3">
-            <h3 className="text-xs font-mono text-zinc-500 uppercase tracking-widest border-b border-zinc-800 pb-1">{cat}s</h3>
-            {productDecisions.filter(p => p.category === cat).map(p => (
-              <div key={p.id} className="bg-zinc-900/40 p-4 rounded-xl tactical-border group">
-                <div className="flex justify-between items-start mb-2">
-                  <div className="flex items-center gap-2">
-                    <div className={`w-2 h-2 rounded-full ${p.decision.status === 'GREEN' ? 'bg-green-500' : p.decision.status === 'YELLOW' ? 'bg-yellow-500' : 'bg-red-500'}`} />
-                    <span className="font-bold">{p.name}</span>
-                  </div>
-                  <button onClick={() => deleteProduct(p.id)} className="opacity-0 group-hover:opacity-100 text-zinc-600 hover:text-red-500 transition-all">
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-                <div className="text-xs text-zinc-400 mb-2">{p.actives.length > 0 ? p.actives.join(', ') : 'No heavy actives'}</div>
-                <div className="text-[10px] bg-black/50 p-2 rounded text-zinc-500 font-mono italic">
-                  OPS: {p.decision.reason}
-                </div>
-              </div>
-            ))}
-          </div>
-        ))}
-      </div>
+    <div className="flex items-center gap-2 shrink-0">
+      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border" style={{ color, borderColor: color }}>
+        {status}
+      </span>
+      <button onClick={onClose} className="text-zinc-500 hover:text-zinc-200">
+        <X className="w-4 h-4" />
+      </button>
     </div>
-  );
-
-  const AddProductView = () => (
-    <div className="space-y-8 animate-in slide-in-from-bottom duration-500">
-      <div className="flex items-center gap-4 mb-4">
-        <button onClick={() => setCurrentScreen('ROUTINE')} className="p-2 bg-zinc-900 rounded-full"><X className="w-5 h-5" /></button>
-        <h2 className="text-2xl font-bold font-space">ACQUIRE PRODUCT</h2>
-      </div>
-
-      <div className="relative aspect-square w-full max-w-sm mx-auto bg-zinc-900 rounded-3xl border-2 border-dashed border-zinc-800 flex flex-col items-center justify-center gap-4 overflow-hidden group">
-        {isScanning ? (
-          <div className="flex flex-col items-center gap-4">
-            <Loader2 className="w-12 h-12 text-green-500 animate-spin" />
-            <p className="font-mono text-xs uppercase text-green-500 animate-pulse">Analyzing Ingredients...</p>
-          </div>
-        ) : (
-          <>
-            <Camera className="w-16 h-16 text-zinc-700 group-hover:text-green-500 transition-colors" />
-            <div className="text-center p-4">
-              <p className="font-bold">Scan Product Bottle</p>
-              <p className="text-xs text-zinc-500">AI will auto-detect category & actives</p>
-            </div>
-            <input 
-              type="file" 
-              accept="image/*" 
-              onChange={handleScanProduct}
-              className="absolute inset-0 opacity-0 cursor-pointer" 
-            />
-          </>
-        )}
-      </div>
-
-      <div className="grid grid-cols-1 gap-4">
-        <div className="text-center">
-          <p className="text-zinc-500 text-sm font-mono">— OR —</p>
-        </div>
-        <button className="w-full bg-zinc-900 p-4 rounded-xl border border-zinc-800 text-left flex justify-between items-center group">
-          <div>
-            <div className="font-bold">Manual Entry</div>
-            <div className="text-xs text-zinc-500">Type in details yourself</div>
-          </div>
-          <ArrowRight className="w-5 h-5 text-zinc-700 group-hover:translate-x-1 transition-transform" />
-        </button>
-      </div>
-    </div>
-  );
-
-  const HistoryView = () => (
-    <div className="space-y-6 animate-in slide-in-from-bottom duration-500">
-      <h2 className="text-3xl font-bold font-space">MISSION LOGS</h2>
-      <div className="space-y-4">
-        {routineLogs.length === 0 ? (
-          <div className="p-8 text-center bg-zinc-900/20 rounded-2xl tactical-border text-zinc-600 italic">
-            No history recorded yet. Use the symptom pulse to start logging.
-          </div>
-        ) : (
-          routineLogs.map((log, i) => (
-            <div key={i} className="p-4 bg-zinc-900/40 rounded-xl tactical-border flex justify-between items-center">
-              <div>
-                <div className="font-bold text-sm">{log.productName}</div>
-                <div className="text-[10px] text-zinc-500 font-mono">{new Date(log.timestamp).toLocaleString()}</div>
-              </div>
-              <div className="text-[10px] font-mono text-green-500 bg-green-500/10 px-2 py-0.5 rounded">LOGGED</div>
-            </div>
-          ))
-        )}
-      </div>
-    </div>
-  );
-
-  return (
-    <div className="min-h-screen bg-black text-zinc-100 flex flex-col font-inter pb-24">
-      <Header onSettings={() => setCurrentScreen('PROFILE')} />
-
-      <main className="flex-1 max-w-2xl mx-auto w-full p-6 space-y-8 overflow-y-auto">
-        {currentScreen === 'DASHBOARD' && <Dashboard />}
-        {currentScreen === 'ROUTINE' && <RoutineView />}
-        {currentScreen === 'ADD' && <AddProductView />}
-        {currentScreen === 'HISTORY' && <HistoryView />}
-        {currentScreen === 'PROFILE' && (
-          <div className="space-y-8 animate-in fade-in">
-            <h2 className="text-3xl font-bold font-space">AGENT PROFILE</h2>
-            <div className="p-6 bg-zinc-900 rounded-2xl tactical-border space-y-4">
-               <div>
-                  <label className="text-xs font-mono uppercase text-zinc-500">Name</label>
-                  <p className="text-xl font-bold">{userProfile.name}</p>
-               </div>
-               <div>
-                  <label className="text-xs font-mono uppercase text-zinc-500">Skin Goals</label>
-                  <div className="flex gap-2 flex-wrap mt-2">
-                    {userProfile.goals.map(g => <span key={g} className="bg-zinc-800 px-3 py-1 rounded text-xs">{g}</span>)}
-                  </div>
-               </div>
-            </div>
-            <button 
-              onClick={() => {
-                setProducts([{ id: '1', name: 'Gentle Cleanser', category: 'cleanse', actives: [] }, { id: '2', name: 'Retinol 0.5%', category: 'active', actives: [ActiveType.RETINOID] }, { id: '3', name: 'Daily Sunscreen SPF 50', category: 'sunscreen', actives: [] }]);
-                setSkinState(s => ({...s, barrierScore: 82, currentSymptoms: { timestamp: Date.now(), stinging: false, redness: false, peeling: false, dryness: false, burning: false }}));
-              }}
-              className="w-full p-4 bg-red-900/20 text-red-500 rounded-xl font-mono text-xs border border-red-500/20 hover:bg-red-900/40 transition-all"
-            >
-              RESET LOCAL AGENT DATA
-            </button>
-          </div>
-        )}
-
-        {/* SECTION 14: DISCLAIMER (MANDATORY) */}
-        <footer className="mt-12 p-4 bg-zinc-900/20 rounded-lg border border-zinc-800/50">
-          <div className="flex gap-3 text-zinc-600 text-[10px] leading-relaxed">
-            <AlertTriangle className="w-6 h-6 shrink-0" />
-            <p>
-              SKIN OPS IS AN INFORMATIONAL TOOL. WE DO NOT PROVIDE MEDICAL ADVICE OR DIAGNOSES. 
-              IF YOU EXPERIENCE SEVERE SWELLING, BLEEDING, OR SIGNS OF INFECTION, SEEK PROFESSIONAL 
-              MEDICAL CARE IMMEDIATELY.
-            </p>
-          </div>
-        </footer>
-      </main>
-
-      {/* STICKY CTA */}
-      <nav className="fixed bottom-0 left-0 right-0 p-4 bg-black/80 backdrop-blur-xl border-t border-zinc-800 flex justify-around items-center z-50">
-        <button 
-          onClick={() => setCurrentScreen('DASHBOARD')}
-          className={`flex flex-col items-center gap-1 transition-colors ${currentScreen === 'DASHBOARD' ? 'text-green-500' : 'text-zinc-500'}`}
-        >
-          <Activity className="w-6 h-6" />
-          <span className="text-[10px] font-mono uppercase">Ops</span>
-        </button>
-        <button 
-          onClick={() => setCurrentScreen('ROUTINE')}
-          className={`flex flex-col items-center gap-1 transition-colors ${currentScreen === 'ROUTINE' ? 'text-green-500' : 'text-zinc-500'}`}
-        >
-          <Shield className="w-6 h-6" />
-          <span className="text-[10px] font-mono uppercase">Safe</span>
-        </button>
-        <div className="relative -mt-12">
-          <button 
-            onClick={() => setCurrentScreen('ADD')}
-            className="w-16 h-16 bg-green-500 rounded-full flex items-center justify-center shadow-lg shadow-green-500/20 hover:scale-110 active:scale-95 transition-all"
-          >
-            <Plus className="text-black w-8 h-8" />
-          </button>
-        </div>
-        <button 
-          onClick={() => setCurrentScreen('HISTORY')}
-          className={`flex flex-col items-center gap-1 transition-colors ${currentScreen === 'HISTORY' ? 'text-green-500' : 'text-zinc-500'}`}
-        >
-          <HistoryIcon className="w-6 h-6" />
-          <span className="text-[10px] font-mono uppercase">Log</span>
-        </button>
-        <button 
-          onClick={() => setCurrentScreen('PROFILE')}
-          className={`flex flex-col items-center gap-1 transition-colors ${currentScreen === 'PROFILE' ? 'text-green-500' : 'text-zinc-500'}`}
-        >
-          <User className="w-6 h-6" />
-          <span className="text-[10px] font-mono uppercase">Profile</span>
-        </button>
-      </nav>
-    </div>
-  );
-}
+  </div>
+);

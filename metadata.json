@@ -1,7 +1,5 @@
 {
-  "name": "SKIN OPS",
-  "description": "Tactical real-time skin decision engine to optimize barrier health and routine timing.",
-  "requestFramePermissions": [
-    "camera"
-  ]
+  "name": "SIGNAL",
+  "description": "Live launch & ballistic-trajectory tracker on an interactive digital map. Combines real public launch data with a physics-based trajectory simulation.",
+  "requestFramePermissions": []
 }
